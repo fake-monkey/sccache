@@ -38,7 +38,7 @@ use crate::{
     config::PreprocessorCacheModeConfig,
     util::{
         Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, basedir_prefix_len,
-        decode_path, encode_path, replace_basedirs, strip_basedirs,
+        decode_path, encode_path, replace_basedirs,
     },
 };
 
@@ -47,7 +47,7 @@ use super::c::hash_arguments;
 
 /// The current format is 1 header byte for the version + bincode encoding
 /// of the [`PreprocessorCacheEntry`] struct.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 3;
 const MAX_PREPROCESSOR_CACHE_ENTRIES: usize = 100;
 const MAX_PREPROCESSOR_CACHE_FILE_INFO_ENTRIES: usize = 10000;
 
@@ -449,7 +449,6 @@ pub fn preprocessor_cache_entry_hash_key(
     plusplus: bool,
     multiarch: bool,
     config: PreprocessorCacheModeConfig,
-    basedirs: &[Vec<u8>],
     git_root: bool,
 ) -> anyhow::Result<Option<String>> {
     // If you change any of the inputs to the hash, you should change `FORMAT_VERSION`.
@@ -469,7 +468,9 @@ pub fn preprocessor_cache_entry_hash_key(
     if git_root {
         m.update(b"basedirs-git-root");
     }
-    hash_arguments(&mut m, arguments, basedirs);
+    // A hit skips include resolution. Stripping -I paths could validate a header
+    // in an old package that is still on disk instead of the one selected now.
+    hash_arguments(&mut m, arguments, &[]);
     for hash in extra_hashes {
         m.update(hash.as_bytes());
     }
@@ -498,9 +499,7 @@ pub fn preprocessor_cache_entry_hash_key(
     let mut buf = vec![];
     encode_path(&mut buf, input_file)?;
 
-    // Strip basedirs from the input file path if configured
-    let buf_to_hash = strip_basedirs(&buf, basedirs);
-    m.update(&buf_to_hash);
+    m.update(&buf);
     let (digest, finder) = file_digest(input_file, None)
         .with_context(|| format!("while hashing the input file '{}'", input_file.display()))?;
     if !config.ignore_time_macros && finder.found_time() {
@@ -1400,7 +1399,6 @@ mod test {
         arguments: &'a [&'a str],
         env_vars: &'a [(OsString, OsString)],
         multiarch: bool,
-        basedirs: &'a [Vec<u8>],
         git_root: bool,
     }
 
@@ -1418,7 +1416,6 @@ mod test {
                 false,
                 self.multiarch,
                 PreprocessorCacheModeConfig::activated(),
-                self.basedirs,
                 self.git_root,
             )
             .unwrap()
@@ -1519,7 +1516,6 @@ mod test {
                 false,
                 false,
                 config,
-                &[],
                 false,
             )
             .unwrap()
@@ -1541,62 +1537,28 @@ mod test {
     }
 
     #[test]
-    fn test_preprocessor_cache_entry_hash_key_basedirs() {
-        #[cfg(target_os = "windows")]
-        use crate::util::normalize_win_path;
-        use std::fs;
-        use tempfile::TempDir;
-
-        // Create two different base directories
-        let dir1 = TempDir::new().unwrap();
-        let dir2 = TempDir::new().unwrap();
-        let dirs = [&dir1, &dir2]
-            .iter()
-            .map(|dir| {
-                let bytes = dir.path().to_string_lossy().into_owned().into_bytes();
-                #[cfg(target_os = "windows")]
-                return normalize_win_path(&bytes);
-                #[cfg(not(target_os = "windows"))]
-                bytes
-            })
-            .collect::<Vec<_>>();
-
-        // Create identical files with the same relative path in each directory
-        let file1_path = dir1.path().join("test.c");
-        let file2_path = dir2.path().join("test.c");
-
-        let content = b"int main() { return 0; }";
-        fs::write(&file1_path, content).unwrap();
-        fs::write(&file2_path, content).unwrap();
-
-        let key = |input: &Path, basedirs: &[Vec<u8>]| {
+    fn test_direct_key_preserves_source_and_include_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = |tree: &str| {
+            let path = dir.path().join(tree).join("main.c");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"#include <lib.h>\n").unwrap();
+            path
+        };
+        let a = source("a");
+        let b = source("b");
+        let key = |input: &Path, arguments: &[&str]| {
             EntryKey {
-                basedirs,
+                arguments,
                 ..Default::default()
             }
             .of(input)
         };
-
-        // Test 1: With basedirs, hashes should be the same
-        assert_eq!(
-            key(&file1_path, &dirs),
-            key(&file2_path, &dirs),
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 2: With basedir1 for first, and basedir2 for second, hashes should be the same
-        assert_eq!(
-            key(&file1_path, &dirs[..1]),
-            key(&file2_path, &dirs[1..]),
-            "Hashes should be equal when using basedirs with identical files in different directories"
-        );
-
-        // Test 3: Without basedirs, hashes should be different
-        assert_ne!(
-            key(&file1_path, &[]),
-            key(&file2_path, &[]),
-            "Hashes should be different without basedirs for files in different directories"
-        );
+        let v1 = format!("-I{}", dir.path().join("v1/include").display());
+        let v2 = format!("-I{}", dir.path().join("v2/include").display());
+        assert_ne!(key(&a, &[&v1]), key(&b, &[&v1]));
+        assert_ne!(key(&a, &[&v1]), key(&a, &[&v2]));
+        assert_ne!(key(&a, &[&v1, &v2]), key(&a, &[&v2, &v1]));
     }
 
     #[test]
@@ -1606,14 +1568,10 @@ mod test {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("test.c");
         std::fs::write(&file, b"int main() { return 0; }").unwrap();
-        let basedir = dir.path().to_string_lossy().into_owned().into_bytes();
-        #[cfg(target_os = "windows")]
-        let basedir = crate::util::normalize_win_path(&basedir);
         let key = |arguments: &[&str], multiarch: bool| {
             EntryKey {
                 arguments,
                 multiarch,
-                basedirs: std::slice::from_ref(&basedir),
                 ..Default::default()
             }
             .of(&file)

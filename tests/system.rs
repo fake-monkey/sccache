@@ -461,6 +461,49 @@ fn test_msvc_responsefile(compiler: Compiler, tempdir: &Path) {
     fs::remove_file(&out_file).unwrap();
 }
 
+#[test]
+#[cfg(target_env = "msvc")]
+fn test_direct_package_switch_with_basedirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packages = ["v1", "v2", "v3"].map(|name| root.join(name));
+    for (package, value) in packages.iter().zip([42, 42, 77]) {
+        let inc = package.join("include");
+        fs::create_dir_all(&inc).unwrap();
+        write_source(&inc, "lib.h", &format!("#define VALUE {value}\n"));
+    }
+    write_source(
+        root,
+        "main.c",
+        "#include <lib.h>\nint f(void) { return VALUE; }\n",
+    );
+    let mut cfg = sccache_client_cfg(root, true);
+    cfg.basedirs = packages.iter().map(|p| p.display().to_string()).collect();
+    write_json_cfg(root, "sccache-cfg.json", &cfg);
+    stop_local_daemon();
+    start_local_daemon(
+        &root.join("sccache-cfg.json"),
+        &root.join("sccache-cached-cfg"),
+    );
+    zero_stats();
+
+    // Keep all packages on disk. v2 can reuse v1's object only after preprocessing.
+    for (index, direct, hits, misses) in [(0, 0, 0, 1), (1, 0, 1, 1), (2, 0, 1, 2), (0, 1, 2, 2)] {
+        sccache_command()
+            .current_dir(root)
+            .args(["cl.exe", "/c", "/showIncludes", "main.c"])
+            .arg(format!("/I{}", packages[index].join("include").display()))
+            .assert()
+            .success();
+        get_stats(move |info| {
+            assert_eq!(direct, info.stats.direct_cache_hits.all());
+            assert_eq!(hits, info.stats.cache_hits.all());
+            assert_eq!(misses, info.stats.cache_misses.all());
+        });
+    }
+    stop_local_daemon();
+}
+
 fn test_msvc_show_includes_cache_hit(
     compiler: Compiler,
     tempdir: &Path,

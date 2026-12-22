@@ -498,16 +498,13 @@ where
             false
         };
 
-        // Preprocessor cache mode leaves the git roots out, so each worktree gets its own entries:
-        // an entry only checks the headers the compile that wrote it opened, and would miss one
-        // that only this worktree has. The object an entry names is still shared.
-        let direct_basedirs = compile_basedirs(&env_vars, storage.basedirs());
+        let configured_basedirs = compile_basedirs(&env_vars, storage.basedirs());
         let uses_git_root = compile_uses_git_root(&env_vars);
         let basedirs = if uses_git_root {
             let source_dir = absolute_input_path.parent().unwrap_or(&cwd);
-            with_worktree_root(&direct_basedirs, source_dir)
+            with_worktree_root(&configured_basedirs, source_dir)
         } else {
-            Cow::Borrowed(&*direct_basedirs)
+            Cow::Borrowed(&*configured_basedirs)
         };
 
         let mut preprocessor_key = if use_preprocessor_cache_mode {
@@ -522,7 +519,6 @@ where
                 self.compiler.plusplus(),
                 self.parsed_args.is_multiarch(),
                 preprocessor_cache_mode_config,
-                &direct_basedirs,
                 uses_git_root,
             )?
         } else {
@@ -531,17 +527,8 @@ where
 
         let direct_attempted = preprocessor_key.is_some() && cache_control == CacheControl::Default;
 
-        // The checkout this compilation belongs to. Basedirs make every checkout
-        // listed share one cache entry, so the include files a preprocessor
-        // cache entry records have to be checked against this tree's copies and
-        // not against the ones that happened to write the entry, and the
-        // dependency file has to name this tree's files.
+        // Dependency files in the object cache still need the current checkout's root.
         let tree_root = compilation_tree_root(&absolute_input_path, &cwd, &basedirs)?;
-        let entry_root = if uses_git_root {
-            compilation_tree_root(&absolute_input_path, &cwd, &direct_basedirs)?
-        } else {
-            tree_root.clone()
-        };
 
         let (preprocessor_output, preprocessor_stderr, include_files) = if needs_preprocessing {
             if let Some(preprocessor_key) = &preprocessor_key
@@ -553,7 +540,7 @@ where
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
                 let hit = preprocessor_cache_entry
-                    .lookup_result_digest(preprocessor_cache_mode_config, entry_root.as_deref());
+                    .lookup_result_digest(preprocessor_cache_mode_config, None);
 
                 if let Some(key) = hit {
                     debug!("Preprocessor cache hit: {preprocessor_key}");
@@ -717,13 +704,7 @@ where
                 .map(|(path, digest)| (digest, path))
                 .collect();
             files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            preprocessor_cache_entry.add_result(
-                start_of_compilation,
-                &key,
-                files,
-                &direct_basedirs,
-                entry_root.as_deref(),
-            );
+            preprocessor_cache_entry.add_result(start_of_compilation, &key, files, &[], None);
 
             if let Err(e) = storage
                 .put_preprocessor_cache_entry(&preprocessor_key, preprocessor_cache_entry)
