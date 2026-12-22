@@ -467,15 +467,15 @@ fn test_direct_package_switch_with_basedirs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let packages = ["v1", "v2", "v3"].map(|name| root.join(name));
-    for (package, value) in packages.iter().zip([42, 42, 77]) {
+    for (package, value) in packages.iter().zip([42, 77, 42]) {
         let inc = package.join("include");
         fs::create_dir_all(&inc).unwrap();
         write_source(&inc, "lib.h", &format!("#define VALUE {value}\n"));
     }
     write_source(
         root,
-        "main.c",
-        "#include <lib.h>\nint f(void) { return VALUE; }\n",
+        "main.cpp",
+        "#include <lib.h>\nint main() { return VALUE; }\n",
     );
     let mut cfg = sccache_client_cfg(root, true);
     cfg.basedirs = packages.iter().map(|p| p.display().to_string()).collect();
@@ -487,20 +487,34 @@ fn test_direct_package_switch_with_basedirs() {
     );
     zero_stats();
 
-    // Keep all packages on disk. v2 can reuse v1's object only after preprocessing.
-    for (index, direct, hits, misses) in [(0, 0, 0, 1), (1, 0, 1, 1), (2, 0, 1, 2), (0, 1, 2, 2)] {
+    // Keep all packages on disk. v3 can reuse v1's object only after preprocessing.
+    let check = |index: usize, value: i32, direct, hits, misses| {
         sccache_command()
             .current_dir(root)
-            .args(["cl.exe", "/c", "/showIncludes", "main.c"])
+            .args(["cl.exe", "/c", "/showIncludes", "main.cpp"])
             .arg(format!("/I{}", packages[index].join("include").display()))
             .assert()
             .success();
+        Command::new("cl.exe")
+            .current_dir(root)
+            .arg("main.obj")
+            .assert()
+            .success();
+        Command::new(root.join("main.exe")).assert().code(value);
         get_stats(move |info| {
             assert_eq!(direct, info.stats.direct_cache_hits.all());
             assert_eq!(hits, info.stats.cache_hits.all());
             assert_eq!(misses, info.stats.cache_misses.all());
         });
-    }
+    };
+    check(0, 42, 0, 0, 1);
+    check(1, 77, 0, 0, 2);
+    check(2, 42, 0, 1, 2);
+    check(0, 42, 1, 2, 2);
+
+    write_source(&packages[0].join("include"), "lib.h", "#define VALUE 99\n");
+    check(0, 99, 1, 2, 3);
+    check(0, 99, 2, 3, 3);
     stop_local_daemon();
 }
 
