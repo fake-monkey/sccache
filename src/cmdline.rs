@@ -125,7 +125,9 @@ fn get_clap_command() -> clap::Command {
             "\n",
             "    COS:       ",
             cfg!(feature = "cos"),
-            "\n"
+            "\n\n",
+            "本定制版的安装、配置和使用说明见中文 README。\n",
+            "https://github.com/fake-monkey/sccache/blob/custom/README.zh-CN.md"
         ))
         .args(&[
             flag_infer_long_and_short("show-stats")
