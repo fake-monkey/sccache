@@ -425,11 +425,12 @@ where
         env: &[(OsString, OsString)],
         storage: &dyn Storage,
         cache_control: CacheControl,
-    ) -> Result<Option<process::Output>> {
+    ) -> Result<Option<(super::CompileResult, process::Output)>> {
         let Some(prefix) = self.compiler.msvc_includes_prefix() else {
             return Ok(None);
         };
         if let Some(path) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yu") {
+            let start = std::time::Instant::now();
             return super::msvc::pch::fallback_consumer(
                 creator,
                 &self.executable,
@@ -438,7 +439,8 @@ where
                 env,
                 &path,
             )
-            .await;
+            .await
+            .map(|output| output.map(|output| super::msvc::pch::uncached_result(output, start)));
         }
         let Some(pch) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yc") else {
             return Ok(None);

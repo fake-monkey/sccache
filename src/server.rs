@@ -1724,6 +1724,25 @@ where
                             stats.compilations += 1;
                             stats.compiler_write_duration += duration;
                         }
+                        CompileResult::PchCacheHit => {
+                            dist_type = DistType::NoDist;
+                            stats.pch_cache_hits += 1;
+                        }
+                        CompileResult::PchCompiled {
+                            duration,
+                            success,
+                            cache_miss,
+                        } => {
+                            dist_type = DistType::NoDist;
+                            if cache_miss {
+                                stats.pch_cache_misses += 1;
+                            }
+                            stats.compilations += 1;
+                            stats.compiler_write_duration += duration;
+                            if !success {
+                                stats.compile_fails += 1;
+                            }
+                        }
                         CompileResult::NotCacheable(dt, duration) => {
                             debug!("[{}]: compile result: not cacheable", out_pretty);
                             dist_type = dt;
@@ -1914,6 +1933,8 @@ pub struct ServerStats {
     pub cache_read_errors: u64,
     /// The count of compilations which were successful but couldn't be cached.
     pub non_cacheable_compilations: u64,
+    pub pch_cache_hits: u64,
+    pub pch_cache_misses: u64,
     /// The count of compilations which forcibly ignored the cache.
     pub forced_recaches: u64,
     /// The count of errors writing to cache.
@@ -1954,6 +1975,8 @@ impl std::ops::AddAssign for ServerStats {
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;
         self.non_cacheable_compilations += rhs.non_cacheable_compilations;
+        self.pch_cache_hits += rhs.pch_cache_hits;
+        self.pch_cache_misses += rhs.pch_cache_misses;
         self.forced_recaches += rhs.forced_recaches;
         self.cache_write_errors += rhs.cache_write_errors;
         self.cache_writes += rhs.cache_writes;
@@ -2103,6 +2126,8 @@ impl ServerStats {
         }
 
         set_stat!(stats_vec, self.compilations, "Compilations");
+        set_stat!(stats_vec, self.pch_cache_hits, "PCH cache hits");
+        set_stat!(stats_vec, self.pch_cache_misses, "PCH cache misses");
         set_stat!(stats_vec, self.compile_fails, "Compilation failures");
 
         set_stat!(

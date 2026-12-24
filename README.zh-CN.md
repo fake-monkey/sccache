@@ -36,3 +36,5 @@ sccache --version
 PCH 更新后，使用它的业务代码通常也需要重新编译。PCH 保持不变时，修改某个 CPP 或它依赖的头文件，通常只影响相关编译任务的缓存。仅业务头文件换了目录时，配置好 `SCCACHE_BASEDIRS` 且编译输入等价，仍可复用缓存。
 
 PCH 缓存适用于同一台机器上的单一本地磁盘缓存。重复构建时，Ninja 可能直接跳过编译。要观察缓存命中，可以保留 sccache 缓存，清理构建产物后重建，再查看 `sccache --show-stats`。
+
+`PCH cache hits` 和 `PCH cache misses` 分别统计 PCH 缓存的命中和未命中。Ninja 跳过 PCH 创建时，这两项保持不变。业务代码的缓存命中仍看 `Cache hits`。

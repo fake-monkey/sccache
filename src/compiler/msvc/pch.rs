@@ -5,7 +5,7 @@
 
 use super::{ParsedArguments, from_local_codepage};
 use crate::cache::{Cache, CacheWrite, FileObjectSource, Storage};
-use crate::compiler::{CacheControl, c::HashKeyParams};
+use crate::compiler::{CacheControl, CompileResult, DistType, c::HashKeyParams};
 use crate::config::{normalize_basedirs, split_basedirs};
 use crate::errors::*;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
@@ -17,6 +17,19 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Instant;
+
+pub(in crate::compiler) fn uncached_result(
+    output: process::Output,
+    start: Instant,
+) -> (CompileResult, process::Output) {
+    let result = if output.status.success() {
+        CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
+    } else {
+        CompileResult::CompileFailed(DistType::NoDist, start.elapsed())
+    };
+    (result, output)
+}
 
 pub(super) fn sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -274,7 +287,8 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     pch: PathBuf,
     storage: &dyn Storage,
     cache_control: CacheControl,
-) -> Result<process::Output> {
+) -> Result<(CompileResult, process::Output)> {
+    let start = Instant::now();
     let file = sidecar(&pch);
     if let Err(e) = fs::remove_file(&file)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -289,7 +303,9 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         || args.depfile.is_some()
         || cache_control == CacheControl::ForceNoCache
     {
-        return compile(creator, executable, arguments, cwd, env, false).await;
+        return compile(creator, executable, arguments, cwd, env, false)
+            .await
+            .map(|output| uncached_result(output, start));
     }
     let (key, inputs, includes) =
         match prepare(creator, executable, cwd, env, args, compiler, prefix).await {
@@ -299,7 +315,7 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
                 output.stderr.extend_from_slice(
                     format!("sccache: creating PCH without cache: {e:#}\n").as_bytes(),
                 );
-                return Ok(output);
+                return Ok(uncached_result(output, start));
             }
         };
     let objects = [
@@ -313,9 +329,8 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         optional: false,
     });
     let pool = tokio::runtime::Handle::current();
-    if cache_control != CacheControl::ForceRecache
-        && let Ok(Cache::Hit(entry)) = storage.get(&key).await
-    {
+    let lookup_enabled = cache_control != CacheControl::ForceRecache;
+    if lookup_enabled && let Ok(Cache::Hit(entry)) = storage.get(&key).await {
         match entry
             .extract_objects(objects.clone(), &pool)
             .await
@@ -323,15 +338,18 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         {
             Ok(()) => {
                 debug!("PCH cache hit: {key}");
-                return Ok(process::Output {
-                    status: crate::util::exit_status_from_code(0),
-                    stdout: if args.msvc_show_includes {
-                        includes
-                    } else {
-                        Vec::new()
+                return Ok((
+                    CompileResult::PchCacheHit,
+                    process::Output {
+                        status: crate::util::exit_status_from_code(0),
+                        stdout: if args.msvc_show_includes {
+                            includes
+                        } else {
+                            Vec::new()
+                        },
+                        stderr: Vec::new(),
                     },
-                    stderr: Vec::new(),
-                });
+                ));
             }
             Err(e) => {
                 warn!("Cannot restore PCH cache entry: {e:#}");
@@ -346,11 +364,16 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     debug!("PCH cache miss: {key}");
     let hide = !args.msvc_show_includes;
     let mut output = compile(creator, executable, arguments, cwd, env, hide).await?;
+    let result = CompileResult::PchCompiled {
+        duration: start.elapsed(),
+        success: output.status.success(),
+        cache_miss: lookup_enabled,
+    };
     let mut paths = vec![cwd.join(&args.input)];
     let stdout = dependencies(&mut output.stdout, prefix, hide, &mut paths);
     let stderr = dependencies(&mut output.stderr, prefix, hide, &mut paths);
     if !output.status.success() {
-        return Ok(output);
+        return Ok((result, output));
     }
     // A PCH that generates type library headers has additional outputs to restore.
     if args
@@ -358,7 +381,7 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         .values()
         .any(|output| output.optional && cwd.join(&output.path).exists())
     {
-        return Ok(output);
+        return Ok((result, output));
     }
     if stdout.is_ok() && stderr.is_ok() && paths == inputs {
         let result = async {
@@ -380,7 +403,7 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
             b"sccache: PCH dependencies differ from the preliminary scan; skipping cache\n",
         );
     }
-    Ok(output)
+    Ok((result, output))
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {

@@ -567,7 +567,7 @@ where
         _env: &[(OsString, OsString)],
         _storage: &dyn Storage,
         _cache_control: CacheControl,
-    ) -> Result<Option<process::Output>> {
+    ) -> Result<Option<(CompileResult, process::Output)>> {
         Ok(None)
     }
 
@@ -609,7 +609,7 @@ where
         debug!("[{}]: get_cached_or_compile: {:?}", out_pretty, arguments);
         let start = Instant::now();
         let may_dist = dist_client.is_some();
-        if let Some(output) = self
+        if let Some(result) = self
             .compile_uncached(
                 &creator,
                 &arguments,
@@ -620,12 +620,7 @@ where
             )
             .await?
         {
-            let result = if output.status.success() {
-                CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
-            } else {
-                CompileResult::CompileFailed(DistType::NoDist, start.elapsed())
-            };
-            return Ok((result, output));
+            return Ok(result);
         }
         let rewrite_includes_only = match dist_client {
             Some(ref client) => client.rewrite_includes_only(),
@@ -1422,6 +1417,12 @@ pub struct CacheWriteInfo {
 
 /// The result of a compilation or cache retrieval.
 pub enum CompileResult {
+    PchCacheHit,
+    PchCompiled {
+        duration: Duration,
+        success: bool,
+        cache_miss: bool,
+    },
     /// An error made the compilation not possible.
     Error,
     /// Result was found in cache.
@@ -1458,6 +1459,17 @@ pub enum ColorMode {
 impl fmt::Debug for CompileResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            CompileResult::PchCacheHit => write!(f, "CompileResult::PchCacheHit"),
+            CompileResult::PchCompiled {
+                duration,
+                success,
+                cache_miss,
+            } => f
+                .debug_struct("CompileResult::PchCompiled")
+                .field("duration", &duration)
+                .field("success", &success)
+                .field("cache_miss", &cache_miss)
+                .finish(),
             CompileResult::Error => write!(f, "CompileResult::Error"),
             CompileResult::CacheHit(ref d, ref ht) => {
                 write!(f, "CompileResult::CacheHit({:?}, {:?})", d, ht)
@@ -1486,6 +1498,19 @@ impl fmt::Debug for CompileResult {
 impl PartialEq<CompileResult> for CompileResult {
     fn eq(&self, other: &CompileResult) -> bool {
         match (self, other) {
+            (Self::PchCacheHit, Self::PchCacheHit) => true,
+            (
+                Self::PchCompiled {
+                    success: a,
+                    cache_miss: am,
+                    ..
+                },
+                Self::PchCompiled {
+                    success: b,
+                    cache_miss: bm,
+                    ..
+                },
+            ) => a == b && am == bm,
             (&CompileResult::Error, &CompileResult::Error) => true,
             (CompileResult::CacheHit(_, ht), CompileResult::CacheHit(_, ht2)) => ht == ht2,
             (
