@@ -33,6 +33,8 @@ use std::process;
 
 use crate::errors::*;
 
+pub(super) mod pch;
+
 /// A struct on which to implement `CCompilerImpl`.
 ///
 /// Needs a little bit of state just to persist `includes_prefix`.
@@ -46,6 +48,10 @@ pub struct Msvc {
 
 #[async_trait]
 impl CCompilerImpl for Msvc {
+    fn msvc_includes_prefix(&self) -> Option<&str> {
+        (!self.is_clang).then_some(&self.includes_prefix)
+    }
+
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Msvc
     }
@@ -314,6 +320,9 @@ ArgData! {
     TooHardFlag,
     TooHard(OsString),
     TooHardPath(PathBuf),
+    PchFile(PathBuf),
+    PchCreate(PathBuf),
+    PchUse(PathBuf),
     PreprocessorArgument(OsString),
     PreprocessorArgumentPath(PathBuf),
     SuppressCompilation,
@@ -380,7 +389,7 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_take_arg!("Fi", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Fm", PathBuf, Concatenated, PassThroughWithPath), // No effect if /c is specified.
     msvc_take_arg!("Fo", PathBuf, Concatenated, Output),
-    msvc_take_arg!("Fp", PathBuf, Concatenated, TooHardPath), // allows users to specify the name for a PCH (when using /Yu or /Yc), PCHs are not supported in sccache.
+    msvc_take_arg!("Fp", PathBuf, Concatenated, PchFile),
     msvc_take_arg!("Fr", PathBuf, Concatenated, TooHardPath),
     msvc_take_arg!("Ft", PathBuf, Concatenated, TooHardPath), // #import include paths - not yet supported.
     msvc_flag!("Fx", TooHardFlag),
@@ -481,8 +490,9 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     msvc_flag!("Y-", PassThrough), // Disable another PCH options
     msvc_take_arg!("YI", OsString, Concatenated, PassThroughWithSuffix), // Has no effect without /Yc
     msvc_flag!("YI-", PassThrough), // Has no effect without /Yc
-    msvc_take_arg!("Yc", PathBuf, Concatenated, TooHardPath), // Compile PCH - not yet supported.
+    msvc_take_arg!("Yc", PathBuf, Concatenated, PchCreate),
     msvc_flag!("Yd", PassThrough),
+    msvc_take_arg!("Yu", PathBuf, Concatenated, PchUse),
     msvc_flag!("Z7", PassThrough), // Add debug info to .obj files.
     msvc_take_arg!("ZH:", OsString, Concatenated, PassThroughWithSuffix),
     msvc_flag!("ZI", DebugInfo), // Implies /FC, which puts absolute paths in error messages -> TooHardFlag?
@@ -627,8 +637,6 @@ msvc_args!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("@", PathBuf, Concatenated, TooHardPath),
 ]);
 
-// TODO: what to do with precompiled header flags? eg: /Yc, /YI, /Yu
-
 /// Options from `CL` are prepended and options from `_CL_` are appended.
 /// The first `#` in each token stands for `=`.
 fn cl_env_args(
@@ -697,6 +705,8 @@ pub fn parse_arguments(
     let mut cxx_module = false;
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
+    let mut pch_file = None;
+    let mut pch_mode = None;
 
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
@@ -708,6 +718,27 @@ pub fn parse_arguments(
     for arg in it {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
+            Some(PchFile(path) | PchCreate(path) | PchUse(path)) => {
+                let flag = arg.flag_str().unwrap();
+                if is_clang || path.as_os_str().is_empty() {
+                    cannot_cache!(flag)
+                }
+                if matches!(arg.get_data(), Some(PchFile(_))) {
+                    if pch_file.replace((flag, cwd.join(path))).is_some() {
+                        cannot_cache!("multiple /Fp")
+                    }
+                } else if pch_mode
+                    .replace((flag, matches!(arg.get_data(), Some(PchCreate(_)))))
+                    .is_some()
+                {
+                    cannot_cache!("multiple PCH modes")
+                }
+                unhashed_args.extend(
+                    arg.normalize(NormalizedDisposition::Concatenated)
+                        .iter_os_strings(),
+                );
+                continue;
+            }
             Some(PassThrough) | Some(PassThroughWithPath(_)) | Some(PassThroughWithSuffix(_)) => {}
             Some(TooHardFlag) | Some(TooHard(_)) | Some(TooHardPath(_)) => {
                 cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
@@ -1095,6 +1126,19 @@ pub fn parse_arguments(
         };
     }
 
+    match (pch_file, pch_mode) {
+        (Some((flag, _)), None) | (None, Some((flag, _))) => cannot_cache!(flag),
+        (Some((_, path)), Some((_, create))) => {
+            if common_args.iter().any(|a| a == "/Y-" || a == "-Y-") {
+                cannot_cache!("disabled PCH")
+            }
+            if !create {
+                let sidecar = pch::sidecar(&path);
+                extra_hash_files.push(sidecar);
+            }
+        }
+        _ => {}
+    }
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
         double_dash_input,
@@ -1704,6 +1748,30 @@ mod test {
 
     fn parse_arguments_clang(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
         super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), true)
+    }
+
+    #[test]
+    fn pch_compile_only_arguments_and_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let create = ovec!["/c", "/Ycfoo.h", "/Fpx.pch", "/FIfoo.h", "foo.cpp"];
+        let CompilerArguments::Ok(args) = super::parse_arguments(&create, cwd, false) else {
+            panic!("PCH creation rejected");
+        };
+        let path = cwd.join("x.pch");
+        assert_eq!(pch::pch_path(&args, cwd, "Yc"), Some(path.clone()));
+        assert_eq!(args.preprocessor_args, ovec!["/FIfoo.h"]);
+        let use_pch = ovec!["/c", "/Yufoo.h", "/Fpx.pch", "/FIfoo.h", "bar.cpp"];
+        let CompilerArguments::Ok(args) = super::parse_arguments(&use_pch, cwd, false) else {
+            panic!("PCH consumer rejected during argument parsing");
+        };
+        assert_eq!(args.extra_hash_files, vec![pch::sidecar(&path)]);
+        assert_eq!(args.unhashed_args, ovec!["/Yufoo.h", "/Fpx.pch"]);
+        assert_eq!(args.preprocessor_args, ovec!["/FIfoo.h"]);
+        assert!(matches!(
+            super::parse_arguments(&use_pch, cwd, true),
+            CompilerArguments::CannotCache(..)
+        ));
     }
 
     #[test]

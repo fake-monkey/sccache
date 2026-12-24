@@ -559,6 +559,18 @@ pub trait CompilerHasher<T>: fmt::Debug + Send + 'static
 where
     T: CommandCreatorSync,
 {
+    async fn compile_uncached(
+        &mut self,
+        _creator: &T,
+        _arguments: &[OsString],
+        _cwd: &Path,
+        _env: &[(OsString, OsString)],
+        _storage: &dyn Storage,
+        _cache_control: CacheControl,
+    ) -> Result<Option<process::Output>> {
+        Ok(None)
+    }
+
     /// Given information about a compiler command, generate a hash key
     /// that can be used for cache lookups, as well as any additional
     /// information that can be reused for compilation if necessary.
@@ -597,6 +609,24 @@ where
         debug!("[{}]: get_cached_or_compile: {:?}", out_pretty, arguments);
         let start = Instant::now();
         let may_dist = dist_client.is_some();
+        if let Some(output) = self
+            .compile_uncached(
+                &creator,
+                &arguments,
+                &cwd,
+                &env_vars,
+                storage.as_ref(),
+                cache_control,
+            )
+            .await?
+        {
+            let result = if output.status.success() {
+                CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
+            } else {
+                CompileResult::CompileFailed(DistType::NoDist, start.elapsed())
+            };
+            return Ok((result, output));
+        }
         let rewrite_includes_only = match dist_client {
             Some(ref client) => client.rewrite_includes_only(),
             _ => false,

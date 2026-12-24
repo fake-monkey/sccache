@@ -79,3 +79,21 @@ By default, the local cache operates in read/write mode. The `SCCACHE_LOCAL_RW_M
 You can use read-only mode to prevent sccache from writing new cache items to the disk. This can be useful, for example, if you want to use items that have already been cached, but not add new ones to the cache. 
 
 Note that this feature is only effective if you already have items in your cache. Using this option on an empty cache will cause sccache to simply do nothing, just add overhead.
+
+## MSVC precompiled headers
+
+For local cl.exe compilations using explicit `/Yc<header>` or `/Yu<header>`
+and `/Fp<file>`, run both commands through sccache. Supply an explicit
+`/Fo` on the creation command line. The build system must finish creation
+before starting consumers.
+
+On the local disk backend, creation uses an input key derived from the
+compiler and ordered `/showIncludes` inputs. A single cache entry contains
+the PCH, its creator object and a digest of the PCH binary as `<file>.hash`.
+Consumers include the sidecar in both cache keys. Missing, invalid or stale
+sidecars cause a native compile with a diagnostic.
+
+Set `SCCACHE_PCH_BASEDIRS` to the project source and build roots for
+cross-checkout reuse. Keep third-party PCH dependencies outside these roots.
+The normal `SCCACHE_BASEDIRS` setting still governs business object caching.
+See [MSVC PCH design](MSVC-PCH.md) for the portability constraints.

@@ -198,6 +198,10 @@ pub enum CCompilerKind {
 /// An interface to a specific C compiler.
 #[async_trait]
 pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
+    fn msvc_includes_prefix(&self) -> Option<&str> {
+        None
+    }
+
     /// Return the kind of compiler.
     fn kind(&self) -> CCompilerKind;
     /// Return true iff this is g++ or clang++.
@@ -413,6 +417,49 @@ where
     T: CommandCreatorSync,
     I: CCompilerImpl,
 {
+    async fn compile_uncached(
+        &mut self,
+        creator: &T,
+        arguments: &[OsString],
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        storage: &dyn Storage,
+        cache_control: CacheControl,
+    ) -> Result<Option<process::Output>> {
+        let Some(prefix) = self.compiler.msvc_includes_prefix() else {
+            return Ok(None);
+        };
+        if let Some(path) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yu") {
+            return super::msvc::pch::fallback_consumer(
+                creator,
+                &self.executable,
+                arguments,
+                cwd,
+                env,
+                &path,
+            )
+            .await;
+        }
+        let Some(pch) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yc") else {
+            return Ok(None);
+        };
+        super::msvc::pch::create(
+            creator,
+            &self.executable,
+            arguments,
+            cwd,
+            env,
+            &self.parsed_args,
+            &self.executable_digest,
+            prefix,
+            pch,
+            storage,
+            cache_control,
+        )
+        .await
+        .map(Some)
+    }
+
     async fn generate_hash_key(
         &mut self,
         creator: &T,

@@ -98,6 +98,10 @@ fn preprocessor_key_path(key: &str) -> PathBuf {
 
 #[async_trait]
 impl CacheStorage for DiskCache {
+    fn is_local_disk(&self) -> bool {
+        true
+    }
+
     async fn get(&self, key: &str) -> Result<Cache> {
         trace!("DiskCache::get({})", key);
         let path = make_key_path(key);
