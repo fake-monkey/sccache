@@ -3,6 +3,8 @@
 [![Matrix](https://img.shields.io/matrix/sccache:mozilla.org)](https://chat.mozilla.org/#/room/#sccache:mozilla.org)
 ![Crates.io](https://img.shields.io/crates/l/sccache)
 
+[中文使用说明](README.zh-CN.md)
+
 [![CodeCov](https://codecov.io/gh/mozilla/sccache/branch/main/graph/badge.svg)](https://codecov.io/gh/mozilla/sccache)
 
 
