@@ -430,17 +430,8 @@ where
             return Ok(None);
         };
         if let Some(path) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yu") {
-            let start = std::time::Instant::now();
-            return super::msvc::pch::fallback_consumer(
-                creator,
-                &self.executable,
-                arguments,
-                cwd,
-                env,
-                &path,
-            )
-            .await
-            .map(|output| output.map(|output| super::msvc::pch::uncached_result(output, start)));
+            super::msvc::pch::validate_consumer(&path)?;
+            return Ok(None);
         }
         let Some(pch) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yc") else {
             return Ok(None);

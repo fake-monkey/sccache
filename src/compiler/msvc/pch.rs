@@ -19,10 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-pub(in crate::compiler) fn uncached_result(
-    output: process::Output,
-    start: Instant,
-) -> (CompileResult, process::Output) {
+fn uncached_result(output: process::Output, start: Instant) -> (CompileResult, process::Output) {
     let result = if output.status.success() {
         CompileResult::NotCacheable(DistType::NoDist, start.elapsed())
     } else {
@@ -72,27 +69,20 @@ fn validate(pch: &Path, sidecar: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::compiler) async fn fallback_consumer<T: CommandCreatorSync>(
-    creator: &T,
-    executable: &Path,
-    arguments: &[OsString],
-    cwd: &Path,
-    env: &[(OsString, OsString)],
-    pch: &Path,
-) -> Result<Option<process::Output>> {
+pub(in crate::compiler) fn validate_consumer(pch: &Path) -> Result<()> {
     let file = sidecar(pch);
-    let Err(reason) = validate(pch, &file) else {
-        return Ok(None);
-    };
-    let mut output = compile(creator, executable, arguments, cwd, env, false).await?;
-    output.stderr.extend_from_slice(
-        format!(
-            "sccache: {reason:#} ({}); compiled without cache. Regenerate the PCH with sccache.\n",
-            file.display()
-        )
-        .as_bytes(),
-    );
-    Ok(Some(output))
+    validate(pch, &file).map_err(|reason| {
+        ProcessError(process::Output {
+            status: crate::util::exit_status_from_code(1),
+            stdout: Vec::new(),
+            stderr: format!(
+                "sccache: error: {reason:#} ({}). Regenerate the PCH with sccache.\n",
+                file.display()
+            )
+            .into_bytes(),
+        })
+        .into()
+    })
 }
 
 fn dependencies(
@@ -416,6 +406,19 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn missing_digest_fails_compilation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pch = dir.path().join("test.pch");
+        fs::write(&pch, b"pch").unwrap();
+        let ProcessError(output) = validate_consumer(&pch)
+            .unwrap_err()
+            .downcast::<ProcessError>()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("test.pch.hash"));
+    }
 
     #[test]
     fn sidecar_requires_product_hash_format() {
