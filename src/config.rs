@@ -963,6 +963,11 @@ pub(crate) fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+pub(crate) fn msvc_file_tracker() -> bool {
+    cfg!(windows)
+        && env::var_os("SCCACHE_MSVC_FILE_TRACKER").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
     string_from_env_var(env_var_name)
         .map(|value| match parse_bool(&value) {
@@ -1377,7 +1382,11 @@ fn config_from_env() -> Result<EnvConfig> {
     let basedirs = env::var_os("SCCACHE_BASEDIRS").map(|s| split_basedirs(&s.to_string_lossy()));
 
     let dist_cache_dir = env::var_os("SCCACHE_DIST_CLIENT_CACHE_DIR").map(PathBuf::from);
-    let client_side_mode = bool_from_env_var("SCCACHE_CLIENT_SIDE")?;
+    let client_side_mode = if msvc_file_tracker() {
+        Some(true)
+    } else {
+        bool_from_env_var("SCCACHE_CLIENT_SIDE")?
+    };
     let error_log_max_size = size_from_env_var("SCCACHE_ERROR_LOG_MAX_SIZE")?;
 
     Ok(EnvConfig {
@@ -1552,6 +1561,11 @@ impl Config {
             // Client-side mode is also not compatible with distributed compilation.
             && dist.scheduler_url.is_none();
 
+        if msvc_file_tracker() && !client_side_mode {
+            bail!(
+                "SCCACHE_MSVC_FILE_TRACKER requires client-side mode without SCCACHE_LOG or distributed compilation"
+            );
+        }
         let (caches, fallback_cache) = conf_caches.clone().into_fallback();
         Ok(Self {
             cache: caches,

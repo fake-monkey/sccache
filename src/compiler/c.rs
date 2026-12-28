@@ -588,8 +588,19 @@ where
                 && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
-                let hit = preprocessor_cache_entry
-                    .lookup_result_digest(preprocessor_cache_mode_config, None);
+                // Stat-only validation can hide header reads from MSBuild.
+                let hit = if self.compiler.kind() == CCompilerKind::Msvc
+                    && crate::config::msvc_file_tracker()
+                {
+                    preprocessor_cache_entry.lookup_with_observer(
+                        preprocessor_cache_mode_config,
+                        None,
+                        Some(&mut |path| std::fs::File::open(path).is_ok()),
+                    )
+                } else {
+                    preprocessor_cache_entry
+                        .lookup_result_digest(preprocessor_cache_mode_config, None)
+                };
 
                 if let Some(key) = hit {
                     debug!("Preprocessor cache hit: {preprocessor_key}");

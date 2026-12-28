@@ -1971,6 +1971,8 @@ impl std::ops::AddAssign for ServerStats {
         self.requests_executed += rhs.requests_executed;
         self.cache_errors += rhs.cache_errors;
         self.cache_hits += rhs.cache_hits;
+        self.direct_cache_hits += rhs.direct_cache_hits;
+        self.direct_cache_misses += rhs.direct_cache_misses;
         self.cache_misses += rhs.cache_misses;
         self.cache_timeouts += rhs.cache_timeouts;
         self.cache_read_errors += rhs.cache_read_errors;

@@ -246,6 +246,15 @@ impl PreprocessorCacheEntry {
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
     ) -> Option<String> {
+        self.lookup_with_observer(config, tree_root, None)
+    }
+
+    pub(crate) fn lookup_with_observer(
+        &self,
+        config: PreprocessorCacheModeConfig,
+        tree_root: Option<&Path>,
+        mut observe: Option<&mut dyn FnMut(&Path) -> bool>,
+    ) -> Option<String> {
         let comparable_root = match tree_root.map(comparable_dir).transpose() {
             Ok(root) => root,
             Err(e) => {
@@ -260,6 +269,13 @@ impl PreprocessorCacheEntry {
                 continue;
             }
             if Self::result_matches(&result.includes, config, tree_root) {
+                if let Some(observe) = &mut observe {
+                    for include in &result.includes {
+                        if !observe(&include.path_in(tree_root)?) {
+                            return None;
+                        }
+                    }
+                }
                 return Some(digest.clone());
             }
         }
@@ -1185,6 +1201,32 @@ mod test {
         let digest =
             entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
         digest.as_deref() == Some("object_key")
+    }
+
+    #[test]
+    fn tracker_observes_includes_on_stat_hits_and_rejects_failed_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let header = root.path().join("dependency.h");
+        std::fs::write(&header, "int x;").unwrap();
+        let entry = entry_with_header(&header, &[], None);
+        let mut config = PreprocessorCacheModeConfig::activated();
+        config.file_stat_matches = true;
+        let mut paths = Vec::new();
+        let hit = entry.lookup_with_observer(
+            config,
+            None,
+            Some(&mut |path| {
+                paths.push(path.to_owned());
+                true
+            }),
+        );
+        assert_eq!(hit.as_deref(), Some("object_key"));
+        assert_eq!(paths, [header]);
+        assert!(
+            entry
+                .lookup_with_observer(config, None, Some(&mut |_| false))
+                .is_none()
+        );
     }
 
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an

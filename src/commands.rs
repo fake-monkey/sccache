@@ -285,7 +285,7 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
             (OsString::from("RUST_BACKTRACE"), OsString::from("1")),
         ];
         for (key, val) in env::vars_os()
-            .filter(|(k, _)| k != "SCCACHE_CLIENT_SIDE")
+            .filter(|(k, _)| k != "SCCACHE_CLIENT_SIDE" && k != "SCCACHE_MSVC_FILE_TRACKER")
             .chain(extra_vars)
         {
             v.extend(

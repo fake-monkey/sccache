@@ -72,6 +72,21 @@ Configuration options and their default values:
 
 See where to write the config in [the configuration doc](Configuration.md).
 
+## MSBuild file tracking
+
+Start the server outside MSBuild with `sccache --start-server` before the first
+tracked build. Set `SCCACHE_MSVC_FILE_TRACKER=1` on the MSBuild process and keep
+`TrackFileAccess=true`. Use one source per invocation (e.g. MultiToolTask without
+`/MP`). This enables client-side mode, so the tracked client restores the outputs
+and runs the compiler on misses. Logging via `SCCACHE_LOG` and distributed
+compilation are incompatible with this mode.
+
+On MSVC direct hits the client opens each recorded include for reading and
+immediately closes it, even when metadata validation skips hashing. A failed
+open falls back to preprocessing. This costs one open per recorded path.
+Keep `skip_system_headers=false`: omitted headers cannot be replayed. Force
+one rebuild when switching modes to replace incomplete tracking logs.
+
 ## Read-only cache mode
 
 By default, the local cache operates in read/write mode. The `SCCACHE_LOCAL_RW_MODE` environment variable can be set to `READ_ONLY` (or `READ_WRITE`) to modify this behavior.

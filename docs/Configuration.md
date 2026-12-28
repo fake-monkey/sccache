@@ -276,6 +276,7 @@ export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY="all"
 
 * `SCCACHE_DIR` local on disk artifact cache directory
 * `SCCACHE_CACHE_SIZE` maximum size of the local on disk cache i.e. `2G` - default is 10G
+* `SCCACHE_MSVC_FILE_TRACKER=1` opts into [MSBuild file tracking](Local.md#msbuild-file-tracking) on Windows. It enables client-side compilation and reopens recorded MSVC headers on direct hits. Disabled by default.
 * `SCCACHE_DIRECT` enable/disable preprocessor caching (see [the local doc](Local.md))
 * `SCCACHE_LOCAL_RW_MODE` the mode that the cache will operate in (`READ_ONLY` or `READ_WRITE`)
 
