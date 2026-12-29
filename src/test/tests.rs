@@ -433,6 +433,7 @@ fn test_cli_rmeta_notification_delivery_from_daemon() {
                 stdout: vec![],
                 stderr: [RMETA_NOTIFICATION, OTHER_STDERR].concat(),
                 color_mode: ColorMode::Off,
+                accesses: None,
             }),
         );
         written_before_finished

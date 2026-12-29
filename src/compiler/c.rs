@@ -429,13 +429,21 @@ where
         let Some(prefix) = self.compiler.msvc_includes_prefix() else {
             return Ok(None);
         };
+        if crate::file_tracker::active() {
+            crate::file_tracker::read(&cwd.join(&self.parsed_args.input));
+            for output in self.parsed_args.outputs.values().filter(|o| !o.optional) {
+                crate::file_tracker::write(&cwd.join(&output.path));
+            }
+        }
         if let Some(path) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yu") {
             super::msvc::pch::validate_consumer(&path)?;
+            crate::file_tracker::read(&path);
             return Ok(None);
         }
         let Some(pch) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yc") else {
             return Ok(None);
         };
+        crate::file_tracker::write(&pch);
         super::msvc::pch::create(
             creator,
             &self.executable,
@@ -581,12 +589,15 @@ where
             {
                 // Stat-only validation can hide header reads from MSBuild.
                 let hit = if self.compiler.kind() == CCompilerKind::Msvc
-                    && crate::config::msvc_file_tracker()
+                    && crate::file_tracker::active()
                 {
                     preprocessor_cache_entry.lookup_with_observer(
                         preprocessor_cache_mode_config,
                         None,
-                        Some(&mut |path| std::fs::File::open(path).is_ok()),
+                        Some(&mut |path| {
+                            crate::file_tracker::read(&cwd.join(path));
+                            true
+                        }),
                     )
                 } else {
                     preprocessor_cache_entry

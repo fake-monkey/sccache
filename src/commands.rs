@@ -621,9 +621,26 @@ where
                         stderr.flush()?;
                         forwarded_notification = true;
                     }
-                    Ok(Response::CompileFinished(result)) => break Some(result),
+                    Ok(Response::TrackedCompileFinished(result, accesses)) => {
+                        break Some(CompileFinished {
+                            accesses: Some(accesses),
+                            ..result
+                        });
+                    }
+                    Ok(Response::CompileFinished(result)) => {
+                        if crate::config::msvc_file_tracker() && result.retcode == Some(0) {
+                            bail!(
+                                "FileTracker: missing file list; restart the updated sccache server outside MSBuild"
+                            );
+                        }
+                        break Some(result);
+                    }
                     Ok(_) => bail!("unexpected response from server"),
                     Err(e) => {
+                        if crate::config::msvc_file_tracker() {
+                            return Err(e)
+                                .context("FileTracker: connection lost during compilation");
+                        }
                         match e.downcast_ref::<io::Error>() {
                             Some(io_e) if io_e.kind() == io::ErrorKind::UnexpectedEof => {
                                 eprintln!(
@@ -691,6 +708,11 @@ where
     match response {
         CompileResponse::CompileStarted => {
             if let Some(mut finished) = finished {
+                if finished.retcode == Some(0)
+                    && let Some(files) = finished.accesses.take()
+                {
+                    files.replay()?;
+                }
                 if forwarded_notification {
                     finished.stderr = without_rmeta_artifact_notifications(&finished.stderr);
                 }
@@ -1124,9 +1146,18 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 });
 
             let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
-            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+            let tracking = crate::config::msvc_file_tracker();
+            let connection = if tracking {
+                let addr = get_addr();
+                connect_to_server(&addr).with_context(|| format!(
+                    "FileTracker: cannot connect to {addr}; run sccache --start-server outside MSBuild"
+                ))
+            } else {
+                connect_or_start_server(&get_addr(), startup_timeout)
+            };
+            let conn = match connection {
                 Ok(conn) => conn,
-                Err(error) if ignore_all_server_io_errors() => {
+                Err(error) if !tracking && ignore_all_server_io_errors() => {
                     eprintln!(
                         "sccache: warning: failed to connect to or start server, \
                          compiling locally instead: {error:#}"

@@ -26,10 +26,6 @@ pub struct ReadOnlyStorage(pub Arc<dyn Storage>);
 
 #[async_trait]
 impl CacheStorage for ReadOnlyStorage {
-    fn is_local_disk(&self) -> bool {
-        self.0.is_local_disk()
-    }
-
     async fn get(&self, key: &str) -> Result<Cache> {
         self.0.get(key).await
     }

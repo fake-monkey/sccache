@@ -85,6 +85,20 @@ pub(in crate::compiler) fn validate_consumer(pch: &Path) -> Result<()> {
     })
 }
 
+pub(super) fn track_includes(
+    bytes: &mut Vec<u8>,
+    prefix: &str,
+    hide: bool,
+    cwd: &Path,
+) -> Result<()> {
+    let mut paths = Vec::new();
+    dependencies(bytes, prefix, hide, &mut paths)?;
+    for path in paths {
+        crate::file_tracker::read(&cwd.join(path));
+    }
+    Ok(())
+}
+
 fn dependencies(
     bytes: &mut Vec<u8>,
     prefix: &str,
@@ -93,8 +107,8 @@ fn dependencies(
 ) -> Result<()> {
     let mut kept = Vec::new();
     ensure!(!prefix.is_empty(), "missing /showIncludes prefix");
-    let mut complete = true;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
+    let mut failure = None;
+    for (index, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
         match from_local_codepage(line) {
             Ok(text) => {
                 if let Some(path) = text.strip_prefix(prefix) {
@@ -104,7 +118,12 @@ fn dependencies(
                     }
                 }
             }
-            Err(_) => complete = false,
+            Err(e) => {
+                failure.get_or_insert_with(|| {
+                    Error::from(e)
+                        .context(format!("cannot decode /showIncludes line {}", index + 1))
+                });
+            }
         }
         if hide {
             kept.extend_from_slice(line);
@@ -113,8 +132,29 @@ fn dependencies(
     if hide {
         *bytes = kept;
     }
-    ensure!(complete, "cannot decode /showIncludes output");
+    if let Some(error) = failure {
+        return Err(error);
+    }
     Ok(())
+}
+
+fn compare_dependencies(scan: &[PathBuf], actual: &[PathBuf]) -> Result<()> {
+    let index = scan.iter().zip(actual).take_while(|(a, b)| a == b).count();
+    if index == scan.len() && index == actual.len() {
+        return Ok(());
+    }
+    let scan_set: std::collections::BTreeSet<_> = scan.iter().collect();
+    let actual_set: std::collections::BTreeSet<_> = actual.iter().collect();
+    bail!(
+        "PCH dependencies differ: scan={}, compile={}, first difference at #{}: {:?} vs {:?}; scan only: {:?}; compile only: {:?}",
+        scan.len(),
+        actual.len(),
+        index + 1,
+        scan.get(index),
+        actual.get(index),
+        scan_set.difference(&actual_set).take(5).collect::<Vec<_>>(),
+        actual_set.difference(&scan_set).take(5).collect::<Vec<_>>()
+    )
 }
 
 fn input_digest(path: &Path, roots: &[Vec<u8>]) -> Result<String> {
@@ -185,7 +225,8 @@ async fn prepare<T: CommandCreatorSync>(
     super::preprocess_cmd(&mut scan, &scan_args, cwd, false, false, true, false);
     let mut output = run_input_output(scan, None).await?;
     let mut inputs = vec![cwd.join(&args.input)];
-    dependencies(&mut output.stderr, prefix, false, &mut inputs)?;
+    dependencies(&mut output.stderr, prefix, false, &mut inputs)
+        .context("preliminary scan stderr")?;
     ensure!(inputs.len() > 1, "no /showIncludes dependencies");
     let includes = output
         .stderr
@@ -253,7 +294,14 @@ async fn compile<T: CommandCreatorSync>(
 ) -> Result<process::Output> {
     let mut command = creator
         .clone()
-        .new_command_with_env(executable, env.iter().cloned());
+        // MSBuild's Unicode output handle belongs to the wrapper process. With
+        // it set, cl sends /showIncludes to that handle instead of our pipes.
+        .new_command_with_env(
+            executable,
+            env.iter()
+                .filter(|(key, _)| !env_var_name_matches(key, "VS_UNICODE_OUTPUT"))
+                .cloned(),
+        );
     command.current_dir(cwd).args(arguments);
     if show_includes {
         command.arg("/showIncludes");
@@ -283,17 +331,45 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     if let Err(e) = fs::remove_file(&file)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        return Err(e).context("cannot invalidate old PCH digest");
+        return Err(e)
+            .with_context(|| format!("cannot invalidate old PCH digest {}", file.display()));
     }
-    if !storage.is_local_disk()
-        || args
-            .outputs
-            .iter()
-            .any(|(name, output)| *name != "obj" && !output.optional)
+    // Consumers key on the actual PCH bytes even when the producer cannot be cached.
+    let build = async |show_includes| {
+        let output = compile(creator, executable, arguments, cwd, env, show_includes).await?;
+        if output.status.success() {
+            let product = pch.clone();
+            let digest = file.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let input = fs::File::open(&product)
+                    .with_context(|| format!("opening {}", product.display()))?;
+                let hash = Digest::reader_sync(input)
+                    .with_context(|| format!("hashing {}", product.display()))?;
+                atomic_write(&digest, &[FORMAT, hash.as_bytes()].concat())
+            })
+            .await
+            .context("PCH digest worker failed")?
+            .with_context(|| format!("cannot generate PCH digest {}", file.display()))?;
+        }
+        Ok::<_, Error>(output)
+    };
+    let build_uncached = async || {
+        let hide = crate::file_tracker::active() && !args.msvc_show_includes;
+        let mut output = build(hide).await?;
+        if crate::file_tracker::active() && output.status.success() {
+            track_includes(&mut output.stdout, prefix, hide, cwd).context("uncached PCH stdout")?;
+            track_includes(&mut output.stderr, prefix, hide, cwd).context("uncached PCH stderr")?;
+        }
+        Ok::<_, Error>(output)
+    };
+    if args
+        .outputs
+        .iter()
+        .any(|(name, output)| *name != "obj" && !output.optional)
         || args.depfile.is_some()
         || cache_control == CacheControl::ForceNoCache
     {
-        return compile(creator, executable, arguments, cwd, env, false)
+        return build_uncached()
             .await
             .map(|output| uncached_result(output, start));
     }
@@ -301,7 +377,7 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         match prepare(creator, executable, cwd, env, args, compiler, prefix).await {
             Ok(prepared) => prepared,
             Err(e) => {
-                let mut output = compile(creator, executable, arguments, cwd, env, false).await?;
+                let mut output = build_uncached().await?;
                 output.stderr.extend_from_slice(
                     format!("sccache: creating PCH without cache: {e:#}\n").as_bytes(),
                 );
@@ -327,6 +403,11 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
             .and_then(|()| validate(&pch, &file))
         {
             Ok(()) => {
+                if crate::file_tracker::active() {
+                    for path in &inputs {
+                        crate::file_tracker::read(&cwd.join(path));
+                    }
+                }
                 debug!("PCH cache hit: {key}");
                 return Ok((
                     CompileResult::PchCacheHit,
@@ -353,7 +434,7 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     }
     debug!("PCH cache miss: {key}");
     let hide = !args.msvc_show_includes;
-    let mut output = compile(creator, executable, arguments, cwd, env, hide).await?;
+    let mut output = build(hide).await?;
     let result = CompileResult::PchCompiled {
         duration: start.elapsed(),
         success: output.status.success(),
@@ -365,6 +446,12 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     if !output.status.success() {
         return Ok((result, output));
     }
+    if crate::file_tracker::active() {
+        // A failed cache consistency check must not discard known dependencies.
+        for path in inputs.iter().chain(&paths) {
+            crate::file_tracker::read(&cwd.join(path));
+        }
+    }
     // A PCH that generates type library headers has additional outputs to restore.
     if args
         .outputs
@@ -373,13 +460,16 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     {
         return Ok((result, output));
     }
-    if stdout.is_ok() && stderr.is_ok() && paths == inputs {
+    if let Err(e) = stdout
+        .context("stdout")
+        .and(stderr.context("stderr"))
+        .and_then(|_| compare_dependencies(&inputs, &paths))
+    {
+        output
+            .stderr
+            .extend_from_slice(format!("sccache: {e:#}; skipping PCH cache\n").as_bytes());
+    } else {
         let result = async {
-            pool.spawn_blocking(move || -> Result<()> {
-                let hash = Digest::reader_sync(fs::File::open(pch)?)?;
-                atomic_write(&file, &[FORMAT, hash.as_bytes()].concat())
-            })
-            .await??;
             let entry = CacheWrite::from_objects(objects, &pool).await?;
             storage.put(&key, entry).await?;
             Ok::<_, Error>(())
@@ -388,18 +478,16 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         if let Err(e) = result {
             warn!("Cannot store PCH cache entry: {e:#}");
         }
-    } else {
-        output.stderr.extend_from_slice(
-            b"sccache: PCH dependencies differ from the preliminary scan; skipping cache\n",
-        );
     }
     Ok((result, output))
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
-    tmp.write_all(data)?;
-    tmp.persist(path)?;
+    tmp.write_all(data)
+        .with_context(|| format!("writing {}", tmp.path().display()))?;
+    tmp.persist(path)
+        .with_context(|| format!("publishing {}", path.display()))?;
     Ok(())
 }
 
@@ -431,6 +519,18 @@ mod test {
         assert!(validate(&pch, &key).is_err());
         atomic_write(&key, &[FORMAT, hash.as_bytes()].concat()).unwrap();
         assert!(validate(&pch, &key).is_ok());
+    }
+
+    #[test]
+    fn dependency_mismatch_reports_order_and_missing_paths() {
+        let scan = ["a.h", "b.h"].map(PathBuf::from);
+        let actual = ["b.h", "a.h", "extra.h"].map(PathBuf::from);
+        let error = compare_dependencies(&scan, &actual)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("first difference at #1"));
+        assert!(error.contains("extra.h"));
+        assert!(compare_dependencies(&scan, &scan).is_ok());
     }
 
     #[test]

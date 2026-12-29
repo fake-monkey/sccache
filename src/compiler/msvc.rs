@@ -1303,6 +1303,10 @@ where
         is_clang,
     );
 
+    let tracking = !is_clang && crate::file_tracker::active();
+    if tracking && !parsed_args.msvc_show_includes {
+        cmd.arg("/showIncludes");
+    }
     if log_enabled!(Debug) {
         debug!("preprocess: {:?}", cmd);
     }
@@ -1311,8 +1315,18 @@ where
     let includes_prefix = includes_prefix.to_string();
     let cwd = cwd.to_owned();
 
-    let output = run_input_output(cmd, None).await?;
+    let mut output = run_input_output(cmd, None).await?;
 
+    if tracking && output.status.success() {
+        // With /E the dependency list goes to stderr; stdout contains the preprocessed source.
+        pch::track_includes(
+            &mut output.stderr,
+            &includes_prefix,
+            !parsed_args.msvc_show_includes,
+            &cwd,
+        )
+        .context("tracking MSVC preprocessor stderr")?;
+    }
     if !is_clang {
         return Ok(output);
     }

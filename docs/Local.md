@@ -77,13 +77,15 @@ See where to write the config in [the configuration doc](Configuration.md).
 Start the server outside MSBuild with `sccache --start-server` before the first
 tracked build. Set `SCCACHE_MSVC_FILE_TRACKER=1` on the MSBuild process and keep
 `TrackFileAccess=true`. Use one source per invocation (e.g. MultiToolTask without
-`/MP`). This enables client-side mode, so the tracked client restores the outputs
-and runs the compiler on misses. Logging via `SCCACHE_LOG` and distributed
-compilation are incompatible with this mode.
+`/MP`). The wrapper only connects to an existing server. If the connection
+fails, restart the server outside MSBuild to keep the daemon out of the tracked
+process tree. This option leaves `SCCACHE_CLIENT_SIDE` independent.
 
-On MSVC direct hits the client opens each recorded include for reading and
-immediately closes it, even when metadata validation skips hashing. A failed
-open falls back to preprocessing. This costs one open per recorded path.
+The daemon returns input and output paths for each tracked MSVC request.
+On direct hits it uses the cached include list; otherwise it collects includes
+with `/showIncludes`. Before reporting success the wrapper opens inputs for
+reading and existing outputs for writing without truncating them. A failed
+open fails the request and reports the path. Restart older daemons before use.
 Keep `skip_system_headers=false`: omitted headers cannot be replayed. Force
 one rebuild when switching modes to replace incomplete tracking logs.
 
@@ -102,11 +104,12 @@ and `/Fp<file>`, run both commands through sccache. Supply an explicit
 `/Fo` on the creation command line. The build system must finish creation
 before starting consumers.
 
-On the local disk backend, creation uses an input key derived from the
-compiler and ordered `/showIncludes` inputs. A single cache entry contains
+PCH creation uses an input key derived from the
+compiler and ordered `/showIncludes` inputs. The configured local or remote backend stores one entry containing
 the PCH, its creator object and a digest of the PCH binary as `<file>.hash`.
-Consumers include the sidecar in both cache keys. Missing, invalid or stale
-sidecars cause a native compile with a diagnostic.
+Successful PCH creation writes the digest even when dependency checks prevent
+caching the PCH. Consumers include the sidecar in both cache keys. Missing,
+invalid or stale sidecars fail compilation with a diagnostic.
 
 Set `SCCACHE_PCH_BASEDIRS` to the project source and build roots for
 cross-checkout reuse. Keep third-party PCH dependencies outside these roots.

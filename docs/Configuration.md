@@ -220,7 +220,7 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_DTLTO_JOBS` how many ThinLTO backend jobs `sccache --dtlto` runs at a time. Defaults to the number of CPUs. See [ThinLTO](ThinLTO.md)
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
 * `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
-* `SCCACHE_MAX_FRAME_LENGTH` how much data can be transferred between client and server
+* `SCCACHE_MAX_FRAME_LENGTH` sets the maximum incoming frame size in bytes on the server (default 256 MiB). Client-side compilation sends a compressed PCH entry in one frame.
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
 * `SCCACHE_CLIENT_SIDE` set to `1` to run the compile in the client process and use the daemon only as a gateway to the cache storage (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This is the recommended mode and is expected to become the only supported configuration in the future. Ignored when `SCCACHE_LOG` or distributed compilation is in use.
 * `SCCACHE_CACHE_READ_TIMEOUT_SECS` how long, in seconds, a cache lookup may take before sccache gives up on it and compiles locally. Defaults to `60`. A lower value helps when the storage backend is slow or unresponsive rather than failing outright, for example in CI.
@@ -276,7 +276,7 @@ export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY="all"
 
 * `SCCACHE_DIR` local on disk artifact cache directory
 * `SCCACHE_CACHE_SIZE` maximum size of the local on disk cache i.e. `2G` - default is 10G
-* `SCCACHE_MSVC_FILE_TRACKER=1` opts into [MSBuild file tracking](Local.md#msbuild-file-tracking) on Windows. It enables client-side compilation and reopens recorded MSVC headers on direct hits. Disabled by default.
+* `SCCACHE_MSVC_FILE_TRACKER=1` opts into [MSBuild file tracking](Local.md#msbuild-file-tracking) on Windows. It requires an existing server and replays MSVC file accesses in the wrapper independently of `SCCACHE_CLIENT_SIDE`. Disabled by default.
 * `SCCACHE_DIRECT` enable/disable preprocessor caching (see [the local doc](Local.md))
 * `SCCACHE_LOCAL_RW_MODE` the mode that the cache will operate in (`READ_ONLY` or `READ_WRITE`)
 

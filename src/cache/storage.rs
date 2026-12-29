@@ -41,10 +41,6 @@ pub enum GetPathResult {
 /// An interface to cache storage.
 #[async_trait]
 pub trait CacheStorage: Send + Sync {
-    fn is_local_disk(&self) -> bool {
-        false
-    }
-
     /// Get a cache entry by `key`.
     ///
     /// If an error occurs, this method should return a `Cache::Error`.

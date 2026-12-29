@@ -1193,6 +1193,8 @@ where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut builder = length_delimited::Builder::new();
+        // Client-side MSVC sends the compressed PCH, object and digest in one RPC.
+        builder.max_frame_length(256 * 1024 * 1024);
         if let Ok(max_frame_length_str) = env::var("SCCACHE_MAX_FRAME_LENGTH") {
             if let Ok(max_frame_length) = max_frame_length_str.parse::<usize>() {
                 builder.max_frame_length(max_frame_length);
@@ -1541,7 +1543,12 @@ where
                             futures::stream::once(
                                 self.clone()
                                     .start_compile_task(c, hasher, cmd, cwd, env_vars)
-                                    .map_ok(Response::CompileFinished),
+                                    .map_ok(|mut result| match result.accesses.take() {
+                                        Some(files) => {
+                                            Response::TrackedCompileFinished(result, files)
+                                        }
+                                        None => Response::CompileFinished(result),
+                                    }),
                             )
                             .boxed()
                         };
@@ -1622,42 +1629,50 @@ where
         let me = self.clone();
 
         util::spawn_on(&self.rt, async move {
-            let result = match me.dist_client.get_client().await {
-                Ok(client) => std::panic::AssertUnwindSafe(hasher.get_cached_or_compile(
-                    &me,
-                    client,
-                    me.creator.clone(),
-                    me.storage.clone(),
-                    arguments,
-                    cwd,
-                    env_vars,
-                    cache_control,
-                    me.rt.clone(),
-                ))
-                .catch_unwind()
-                .await
-                .map_err(|e| {
-                    let panic = e
-                        .downcast_ref::<&str>()
-                        .map(|s| &**s)
-                        .or_else(|| e.downcast_ref::<String>().map(|s| &**s))
-                        .unwrap_or("An unknown panic was caught.");
-                    let thread = std::thread::current();
-                    let thread_name = thread.name().unwrap_or("unnamed");
-                    if let Some((file, line, column)) = PANIC_LOCATION.with(|l| l.take()) {
-                        anyhow!(
-                            "thread '{thread_name}' panicked at {file}:{line}:{column}: {panic}"
-                        )
-                    } else {
-                        anyhow!("thread '{thread_name}' panicked: {panic}")
-                    }
-                })
-                .and_then(std::convert::identity),
-                Err(e) => Err(e),
-            };
-
+            let tracking = cfg!(windows)
+                && env_vars.iter().any(|(key, value)| {
+                    crate::util::env_var_name_matches(key, "SCCACHE_MSVC_FILE_TRACKER")
+                        && value == "1"
+                });
+            let (result, accesses) = crate::file_tracker::collect(tracking, async {
+                match me.dist_client.get_client().await {
+                    Ok(client) => std::panic::AssertUnwindSafe(hasher.get_cached_or_compile(
+                        &me,
+                        client,
+                        me.creator.clone(),
+                        me.storage.clone(),
+                        arguments,
+                        cwd,
+                        env_vars,
+                        cache_control,
+                        me.rt.clone(),
+                    ))
+                    .catch_unwind()
+                    .await
+                    .map_err(|e| {
+                        let panic = e
+                            .downcast_ref::<&str>()
+                            .map(|s| &**s)
+                            .or_else(|| e.downcast_ref::<String>().map(|s| &**s))
+                            .unwrap_or("An unknown panic was caught.");
+                        let thread = std::thread::current();
+                        let thread_name = thread.name().unwrap_or("unnamed");
+                        if let Some((file, line, column)) = PANIC_LOCATION.with(|l| l.take()) {
+                            anyhow!(
+                                "thread '{thread_name}' panicked at {file}:{line}:{column}: {panic}"
+                            )
+                        } else {
+                            anyhow!("thread '{thread_name}' panicked: {panic}")
+                        }
+                    })
+                    .and_then(std::convert::identity),
+                    Err(e) => Err(e),
+                }
+            })
+            .await;
             let mut cache_write = None;
             let mut res = CompileFinished {
+                accesses,
                 color_mode,
                 ..Default::default()
             };
