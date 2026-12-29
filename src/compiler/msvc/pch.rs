@@ -94,7 +94,7 @@ pub(super) fn track_includes(
     let mut paths = Vec::new();
     dependencies(bytes, prefix, hide, &mut paths)?;
     for path in paths {
-        crate::file_tracker::read(&cwd.join(path));
+        crate::file_access::read(&cwd.join(path));
     }
     Ok(())
 }
@@ -354,9 +354,9 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
         Ok::<_, Error>(output)
     };
     let build_uncached = async || {
-        let hide = crate::file_tracker::active() && !args.msvc_show_includes;
+        let hide = crate::file_access::active() && !args.msvc_show_includes;
         let mut output = build(hide).await?;
-        if crate::file_tracker::active() && output.status.success() {
+        if crate::file_access::active() && output.status.success() {
             track_includes(&mut output.stdout, prefix, hide, cwd).context("uncached PCH stdout")?;
             track_includes(&mut output.stderr, prefix, hide, cwd).context("uncached PCH stderr")?;
         }
@@ -403,9 +403,9 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
             .and_then(|()| validate(&pch, &file))
         {
             Ok(()) => {
-                if crate::file_tracker::active() {
+                if crate::file_access::active() {
                     for path in &inputs {
-                        crate::file_tracker::read(&cwd.join(path));
+                        crate::file_access::read(&cwd.join(path));
                     }
                 }
                 debug!("PCH cache hit: {key}");
@@ -446,10 +446,10 @@ pub(in crate::compiler) async fn create<T: CommandCreatorSync>(
     if !output.status.success() {
         return Ok((result, output));
     }
-    if crate::file_tracker::active() {
+    if crate::file_access::active() {
         // A failed cache consistency check must not discard known dependencies.
         for path in inputs.iter().chain(&paths) {
-            crate::file_tracker::read(&cwd.join(path));
+            crate::file_access::read(&cwd.join(path));
         }
     }
     // A PCH that generates type library headers has additional outputs to restore.

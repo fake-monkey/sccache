@@ -306,7 +306,8 @@ pub fn try_parse() -> Result<Command> {
                 // almost surely do the wrong thing, as the compiler gets executed
                 // in a different process tree.
                 env_vars.retain(|(k, _v)| {
-                    k != "LD_PRELOAD"
+                    !crate::util::env_var_name_matches(k, "SCCACHE_MSVC_FILE_TRACKER")
+                        && k != "LD_PRELOAD"
                         && k != "RUNNING_UNDER_RR"
                         && k != "HOSTNAME"
                         && k != "PWD"

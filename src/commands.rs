@@ -503,6 +503,7 @@ where
         exe: exe.as_ref().to_owned().into(),
         cwd: cwd.as_ref().to_owned().into(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
+        report_file_accesses: crate::config::msvc_file_tracker(),
         env_vars,
     });
     trace!("request_compile: {:?}", req);
@@ -621,18 +622,7 @@ where
                         stderr.flush()?;
                         forwarded_notification = true;
                     }
-                    Ok(Response::TrackedCompileFinished(result, accesses)) => {
-                        break Some(CompileFinished {
-                            accesses: Some(accesses),
-                            ..result
-                        });
-                    }
                     Ok(Response::CompileFinished(result)) => {
-                        if crate::config::msvc_file_tracker() && result.retcode == Some(0) {
-                            bail!(
-                                "FileTracker: missing file list; restart the updated sccache server outside MSBuild"
-                            );
-                        }
                         break Some(result);
                     }
                     Ok(_) => bail!("unexpected response from server"),
@@ -708,10 +698,12 @@ where
     match response {
         CompileResponse::CompileStarted => {
             if let Some(mut finished) = finished {
-                if finished.retcode == Some(0)
-                    && let Some(files) = finished.accesses.take()
-                {
-                    files.replay()?;
+                if finished.retcode == Some(0) && crate::config::msvc_file_tracker() {
+                    finished
+                        .accesses
+                        .take()
+                        .context("FileTracker: missing file list")?
+                        .replay()?;
                 }
                 if forwarded_notification {
                     finished.stderr = without_rmeta_artifact_notifications(&finished.stderr);
@@ -880,6 +872,7 @@ where
         exe: exe_path.as_os_str().to_owned(),
         cwd: cwd.as_os_str().to_owned(),
         args: cmdline.clone(),
+        report_file_accesses: crate::config::msvc_file_tracker(),
         env_vars,
     };
     let (compile_resp, finished, forwarded_notification) =
@@ -1216,8 +1209,58 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     Ok(0)
 }
 
+impl crate::file_access::Accesses {
+    pub(crate) fn replay(self) -> Result<()> {
+        for path in self.reads {
+            File::open(&path)
+                .with_context(|| format!("FileTracker: opening input {}", path.display()))?;
+        }
+        for path in self.writes {
+            // OPEN_EXISTING with write access is enough for a write tlog. Never truncate.
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("FileTracker: opening output {}", path.display()))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod test {
+    use crate::file_access::Accesses;
+    #[test]
+    fn replay_reports_missing_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Accesses::default();
+        files.reads.insert(dir.path().join("missing.h"));
+        let error = files.replay().unwrap_err();
+        assert!(error.to_string().contains("missing.h"));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn replay_preserves_contents_and_never_creates_missing_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let obj = dir.path().join("unit.obj");
+        std::fs::write(&obj, b"cached object")?;
+        let mut files = Accesses::default();
+        files.writes.insert(obj.clone());
+        files.replay()?;
+        assert_eq!(std::fs::read(&obj)?, b"cached object");
+        std::fs::remove_file(&obj)?;
+        let mut files = Accesses::default();
+        files.writes.insert(obj.clone());
+        let error = files.replay().unwrap_err();
+        assert!(error.to_string().contains("unit.obj"));
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        assert!(!obj.exists());
+        Ok(())
+    }
+
     use super::*;
     use crate::jobserver::Client;
     use crate::mock_command::{

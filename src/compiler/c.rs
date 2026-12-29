@@ -429,21 +429,21 @@ where
         let Some(prefix) = self.compiler.msvc_includes_prefix() else {
             return Ok(None);
         };
-        if crate::file_tracker::active() {
-            crate::file_tracker::read(&cwd.join(&self.parsed_args.input));
+        if crate::file_access::active() {
+            crate::file_access::read(&cwd.join(&self.parsed_args.input));
             for output in self.parsed_args.outputs.values().filter(|o| !o.optional) {
-                crate::file_tracker::write(&cwd.join(&output.path));
+                crate::file_access::write(&cwd.join(&output.path));
             }
         }
         if let Some(path) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yu") {
             super::msvc::pch::validate_consumer(&path)?;
-            crate::file_tracker::read(&path);
+            crate::file_access::read(&path);
             return Ok(None);
         }
         let Some(pch) = super::msvc::pch::pch_path(&self.parsed_args, cwd, "Yc") else {
             return Ok(None);
         };
-        crate::file_tracker::write(&pch);
+        crate::file_access::write(&pch);
         super::msvc::pch::create(
             creator,
             &self.executable,
@@ -587,24 +587,11 @@ where
                 && let Some(preprocessor_cache_entry) =
                     read_preprocessor_cache_entry(&mut seekable, preprocessor_key)
             {
-                // Stat-only validation can hide header reads from MSBuild.
-                let hit = if self.compiler.kind() == CCompilerKind::Msvc
-                    && crate::file_tracker::active()
-                {
-                    preprocessor_cache_entry.lookup_with_observer(
-                        preprocessor_cache_mode_config,
-                        None,
-                        Some(&mut |path| {
-                            crate::file_tracker::read(&cwd.join(path));
-                            true
-                        }),
-                    )
-                } else {
-                    preprocessor_cache_entry
-                        .lookup_result_digest(preprocessor_cache_mode_config, None)
-                };
-
-                if let Some(key) = hit {
+                if let Some(key) = direct_key(
+                    &preprocessor_cache_entry,
+                    preprocessor_cache_mode_config,
+                    &cwd,
+                ) {
                     debug!("Preprocessor cache hit: {preprocessor_key}");
                     // A compiler binary may be a symlink to another and
                     // so has the same digest, but that means
@@ -1175,6 +1162,22 @@ trait PreprocessorFSAbstraction {
 struct StandardFsAbstraction;
 
 impl PreprocessorFSAbstraction for StandardFsAbstraction {}
+
+fn direct_key(
+    entry: &PreprocessorCacheEntry,
+    config: PreprocessorCacheModeConfig,
+    cwd: &Path,
+) -> Option<String> {
+    let (digest, includes) = entry.lookup(config, None)?;
+    if crate::file_access::active() {
+        for include in includes {
+            if let Some(path) = include.path_in(None) {
+                crate::file_access::read(&cwd.join(path));
+            }
+        }
+    }
+    Some(digest.to_owned())
+}
 
 // Returns false if the include file was "too new" (meaning modified during or
 // after the start of the compilation) and therefore should disable
@@ -2163,8 +2166,8 @@ mod test {
         t("Cu");
     }
 
-    #[test]
-    fn test_remembered_time_macro_header_matches_on_lookup() {
+    #[tokio::test]
+    async fn test_remembered_time_macro_header_matches_on_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let header = dir.path().join("date.h");
         std::fs::write(&header, b"static const char *d = __DATE__ __TIMESTAMP__;\n").unwrap();
@@ -2190,10 +2193,17 @@ mod test {
             .into_iter()
             .map(|(path, digest)| (digest, path));
         entry.add_result(later, "result", files, &[], None);
-        assert_eq!(
-            entry.lookup_result_digest(config, None).as_deref(),
-            Some("result")
-        );
+        for enabled in [false, true] {
+            let (key, accesses) = crate::file_access::collect(enabled, async {
+                direct_key(&entry, config, dir.path())
+            })
+            .await;
+            assert_eq!(key.as_deref(), Some("result"));
+            assert_eq!(
+                accesses.map(|files| files.reads),
+                enabled.then(|| std::collections::BTreeSet::from([header.clone()]))
+            );
+        }
     }
 
     #[test]

@@ -1303,7 +1303,9 @@ where
         let info = self
             .compiler_info(exe.into(), cwd.clone(), &cmd, &env_vars)
             .await;
-        Ok(me.check_compiler(info, cmd, cwd, env_vars).await)
+        Ok(me
+            .check_compiler(info, cmd, cwd, env_vars, compile.report_file_accesses)
+            .await)
     }
 
     /// Run a compile entirely in the current process (used in client-side mode).
@@ -1507,6 +1509,7 @@ where
         cmd: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        report_file_accesses: bool,
     ) -> SccacheResponse {
         match compiler {
             Err(e) => {
@@ -1532,7 +1535,14 @@ where
                             me.notification_tx = Some(tx);
                             let finished = util::spawn_on(
                                 &self.rt,
-                                me.start_compile_task(c, hasher, cmd, cwd, env_vars),
+                                me.start_compile_task(
+                                    c,
+                                    hasher,
+                                    cmd,
+                                    cwd,
+                                    env_vars,
+                                    report_file_accesses,
+                                ),
                             );
                             rx.map(|chunk| Ok(Response::ArtifactNotification(chunk)))
                                 .chain(futures::stream::once(async move {
@@ -1542,13 +1552,15 @@ where
                         } else {
                             futures::stream::once(
                                 self.clone()
-                                    .start_compile_task(c, hasher, cmd, cwd, env_vars)
-                                    .map_ok(|mut result| match result.accesses.take() {
-                                        Some(files) => {
-                                            Response::TrackedCompileFinished(result, files)
-                                        }
-                                        None => Response::CompileFinished(result),
-                                    }),
+                                    .start_compile_task(
+                                        c,
+                                        hasher,
+                                        cmd,
+                                        cwd,
+                                        env_vars,
+                                        report_file_accesses,
+                                    )
+                                    .map_ok(Response::CompileFinished),
                             )
                             .boxed()
                         };
@@ -1594,6 +1606,7 @@ where
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        report_file_accesses: bool,
     ) -> Result<CompileFinished> {
         self.stats.lock().await.requests_executed += 1;
 
@@ -1629,12 +1642,7 @@ where
         let me = self.clone();
 
         util::spawn_on(&self.rt, async move {
-            let tracking = cfg!(windows)
-                && env_vars.iter().any(|(key, value)| {
-                    crate::util::env_var_name_matches(key, "SCCACHE_MSVC_FILE_TRACKER")
-                        && value == "1"
-                });
-            let (result, accesses) = crate::file_tracker::collect(tracking, async {
+            let (result, accesses) = crate::file_access::collect(report_file_accesses, async {
                 match me.dist_client.get_client().await {
                     Ok(client) => std::panic::AssertUnwindSafe(hasher.get_cached_or_compile(
                         &me,
@@ -3114,6 +3122,7 @@ mod tests {
             .into_iter()
             .map(Into::into)
             .collect(),
+            report_file_accesses: false,
             env_vars: vec![],
         }
     }

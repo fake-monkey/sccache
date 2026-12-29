@@ -1303,7 +1303,7 @@ where
         is_clang,
     );
 
-    let tracking = !is_clang && crate::file_tracker::active();
+    let tracking = !is_clang && crate::file_access::active();
     if tracking && !parsed_args.msvc_show_includes {
         cmd.arg("/showIncludes");
     }

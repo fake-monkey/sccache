@@ -41,7 +41,7 @@ mod compiler;
 pub mod config;
 pub mod dist;
 mod dtlto;
-mod file_tracker;
+mod file_access;
 mod git;
 mod jobserver;
 pub mod lru_disk_cache;

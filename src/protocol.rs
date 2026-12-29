@@ -77,11 +77,8 @@ pub enum Response {
     /// Currently only `.rmeta` notifications are sent (for Cargo pipelining).
     ArtifactNotification(Vec<u8>),
 
-    // Append new variants to preserve bincode's existing response discriminants.
     /// A failed `StorageGetPath` or `StorageGetRaw` lookup.
     StorageReadError(String),
-    /// Opt-in MSBuild client replays accesses before reporting success.
-    TrackedCompileFinished(CompileFinished, crate::file_tracker::Accesses),
 }
 
 /// Possible responses from the server for a `Compile` request.
@@ -108,9 +105,8 @@ pub struct CompileFinished {
     pub stderr: Vec<u8>,
     /// The state of any compiler options passed to control color output.
     pub color_mode: ColorMode,
-    /// Sent only through TrackedCompileFinished to preserve the existing wire format.
-    #[serde(skip)]
-    pub(crate) accesses: Option<crate::file_tracker::Accesses>,
+    /// File accesses requested by the client.
+    pub(crate) accesses: Option<crate::file_access::Accesses>,
 }
 
 /// The contents of a compile request from a client.
@@ -122,6 +118,8 @@ pub struct Compile {
     pub cwd: OsString,
     /// The commandline arguments passed to the compiler.
     pub args: Vec<OsString>,
+    /// Include input and output paths in the compilation response.
+    pub report_file_accesses: bool,
     /// The environment variables present when the compiler was executed, as (var, val).
     pub env_vars: Vec<(OsString, OsString)>,
 }

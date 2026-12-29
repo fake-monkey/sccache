@@ -239,22 +239,13 @@ impl PreprocessorCacheEntry {
         }
     }
 
-    /// Returns the digest of the first result whose expected included files
+    /// Returns the first result whose expected included files
     /// are already on disk and have not changed.
-    pub fn lookup_result_digest(
+    pub(crate) fn lookup(
         &self,
         config: PreprocessorCacheModeConfig,
         tree_root: Option<&Path>,
-    ) -> Option<String> {
-        self.lookup_with_observer(config, tree_root, None)
-    }
-
-    pub(crate) fn lookup_with_observer(
-        &self,
-        config: PreprocessorCacheModeConfig,
-        tree_root: Option<&Path>,
-        mut observe: Option<&mut dyn FnMut(&Path) -> bool>,
-    ) -> Option<String> {
+    ) -> Option<(&str, &[IncludeEntry])> {
         let comparable_root = match tree_root.map(comparable_dir).transpose() {
             Ok(root) => root,
             Err(e) => {
@@ -269,14 +260,7 @@ impl PreprocessorCacheEntry {
                 continue;
             }
             if Self::result_matches(&result.includes, config, tree_root) {
-                if let Some(observe) = &mut observe {
-                    for include in &result.includes {
-                        if !observe(&include.path_in(tree_root)?) {
-                            return None;
-                        }
-                    }
-                }
-                return Some(digest.clone());
+                return Some((digest, &result.includes));
             }
         }
         None
@@ -752,7 +736,7 @@ impl IncludeEntry {
     ///
     /// `None` when the entry was recorded relative to a tree and this
     /// compilation is in none.
-    fn path_in(&self, tree_root: Option<&Path>) -> Option<Cow<'_, Path>> {
+    pub(crate) fn path_in(&self, tree_root: Option<&Path>) -> Option<Cow<'_, Path>> {
         // Included files are recorded as absolute paths, so a relative one was
         // made relative to its tree.
         let path = Path::new(self.path.as_os_str());
@@ -1198,35 +1182,24 @@ mod test {
     }
 
     fn hits(entry: &PreprocessorCacheEntry, tree_root: Option<&Path>) -> bool {
-        let digest =
-            entry.lookup_result_digest(PreprocessorCacheModeConfig::activated(), tree_root);
-        digest.as_deref() == Some("object_key")
+        let digest = entry
+            .lookup(PreprocessorCacheModeConfig::activated(), tree_root)
+            .map(|(key, _)| key);
+        digest == Some("object_key")
     }
 
     #[test]
-    fn tracker_observes_includes_on_stat_hits_and_rejects_failed_opens() {
+    fn stat_hit_returns_matching_includes() {
         let root = tempfile::tempdir().unwrap();
         let header = root.path().join("dependency.h");
         std::fs::write(&header, "int x;").unwrap();
         let entry = entry_with_header(&header, &[], None);
         let mut config = PreprocessorCacheModeConfig::activated();
         config.file_stat_matches = true;
-        let mut paths = Vec::new();
-        let hit = entry.lookup_with_observer(
-            config,
-            None,
-            Some(&mut |path| {
-                paths.push(path.to_owned());
-                true
-            }),
-        );
-        assert_eq!(hit.as_deref(), Some("object_key"));
-        assert_eq!(paths, [header]);
-        assert!(
-            entry
-                .lookup_with_observer(config, None, Some(&mut |_| false))
-                .is_none()
-        );
+        let (digest, includes) = entry.lookup(config, None).unwrap();
+        assert_eq!(digest, "object_key");
+        assert_eq!(includes.len(), 1);
+        assert_eq!(includes[0].path_in(None).unwrap(), header);
     }
 
     /// Two checkouts listed as basedirs share a preprocessor cache entry, so an
